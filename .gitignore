@@ -1,0 +1,12 @@
+# only track the files listed below; everything else (data, venv, archives, pickles) stays local
+/*
+!/.gitignore
+!/README.md
+!/report.typ
+!/report.pdf
+!/src/
+/src/*
+!/src/collisionDetectionPandas.py
+!/src/collisionDetectionSpark.py
+!/src/pyproject.toml
+!/src/requirements.txt
