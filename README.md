@@ -12,7 +12,3 @@ How to run it: you need Python 3.12 and the pinned packages (`pip install -r src
 python src/collisionDetectionPandas.py
 python src/collisionDetectionSpark.py
 ```
-
-Whats done: all six methods are implemented (1.1 to 1.3 and 2.1 to 2.3). Pandas single-threaded, pandas multiprocessing and Spark all find the same 6,356 collision pairs in the sample data. The runtime and scalability results are in the report.
-
-Whats left: the contribution table in the report still needs everyone's names and percentages. After that we zip the two scripts and the PDF as `DIA Exercise <studentID>.zip` and submit it in ISIS by 28 January 2027, 23:59.
