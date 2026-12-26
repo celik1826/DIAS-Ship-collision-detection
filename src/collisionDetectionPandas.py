@@ -40,20 +40,24 @@ def loadData() -> pd.DataFrame:
 def preprocess(data: pd.DataFrame) -> pd.DataFrame:
     # === Data Transformations ===
     print(f'=== Transforming the data (i.e., feature selection, resampling, etc.) ===')
+
     # select interested features
     data = data[["MMSI", "# Timestamp", "Longitude", "Latitude", "SOG", "Heading"]]
     data = data.dropna()
     data = data.drop_duplicates()
     data['DateTime'] = pd.to_datetime(data['# Timestamp'])
+
     # resample the data with the specified frequency
     data = data.groupby("MMSI").apply(lambda dfGroup: dfGroup.drop_duplicates(subset=['DateTime'])
             .set_index("DateTime").resample(RESAMPLE_FREQUENCY).nearest(limit=1).dropna(how='all')
         ).drop_duplicates().reset_index(drop=True)
+
     # retain original timestamp as datetime type
     data['DateTime'] = pd.to_datetime(data['# Timestamp'])
     data = data.drop_duplicates() # resampling strategy 'nearest' might duplicate entries
 
     data.sort_values(["MMSI", "DateTime"], inplace=True)
+
     lookaheadTimesList = list()
     for idx, (vIdx, vessel) in enumerate(data.iterrows()):
         lookaheadTime = LOOKAHEAD_TIME
@@ -75,6 +79,7 @@ def ktsToMps(velocityKnots):
     return velocityKnots * 1_852 / (60 * 60)
 
 geod = Geod(ellps='WGS84', proj="utm", zone=33)
+
 def getFuturePosition(p, azi, dist):
     futLon, futLat, bckAzi = geod.fwd(p[0], p[1], azi, dist)
     return np.array([futLon, futLat])
@@ -96,14 +101,16 @@ def checkCollision(vesselA, vesselB):
     # get change in position after one second
     at = getFuturePosition(a1, vesselA["Heading"], ktsToMps(vesselA["SOG"])) - a1
     bt = getFuturePosition(b1, vesselB["Heading"], ktsToMps(vesselB["SOG"])) - b1
+
     # minimum and maximum time bounds to consider
     t0 = max(vesselA["DateTime"], vesselB["DateTime"])
     t1 = min(vesselA["DateTime"] + vesselA["LookaheadTime"], vesselB["DateTime"] + vesselB["LookaheadTime"])
+
     if(t1 < t0):
         return None # no collision during considered time range
     # positions at time t0
-    a0 = a1 + at * (t0 - vesselA["DateTime"]).total_seconds()
-    b0 = b1 + bt * (t0 - vesselB["DateTime"]).total_seconds()
+    a0 = a1 + at * (vesselA["DateTime"] - t0).seconds
+    b0 = b1 + bt * (vesselB["DateTime"] - t0).seconds
     with np.errstate(divide='ignore', invalid='ignore'):
         # obtain time of minimum distance (in seconds from t0)
         # adapted from https://codepen.io/sveinatle/pen/OPqLKE
@@ -122,63 +129,62 @@ def checkCollision(vesselA, vesselB):
 def processSingleThreaded(aisData: pd.DataFrame) -> pd.DataFrame:
     columns = ["A.MMSI", "A.DateTime", "B.MMSI", "B.DateTime"]
     resultTypes = dict(zip(columns, [aisData["MMSI"].dtype, aisData["DateTime"].dtype] * 2))
+
     if len(aisData) < 2:
         return pd.DataFrame(columns=columns).astype(resultTypes)
 
-    # sweep over time: a later report can only overlap if it starts before this lookahead ends
+    # Sweep over time
     data = aisData.sort_values(["DateTime", "MMSI"])
     times = data["DateTime"].to_numpy()
     endTimes = (data["DateTime"] + data["LookaheadTime"]).to_numpy()
     lastCandidates = times.searchsorted(endTimes, side="right")
+
     vessels = data["MMSI"].to_numpy()
     speeds = data["SOG"].to_numpy()
-    latitudes = data["Latitude"].to_numpy()
-    # latitude band each vessel covers during its lookahead (same linear motion as checkCollision)
-    _, nextLatitudes, _ = geod.fwd(
-        data["Longitude"].to_numpy(), latitudes, data["Heading"].to_numpy(), ktsToMps(speeds)
-    )
-    lookaheadSeconds = data["LookaheadTime"].dt.total_seconds().to_numpy()
-    endLatitudes = latitudes + (nextLatitudes - latitudes) * lookaheadSeconds
-    lowLatitudes = np.minimum(latitudes, endLatitudes)
-    highLatitudes = np.maximum(latitudes, endLatitudes)
-    # one degree of WGS84 latitude is at least 110 km, so this margin never drops a pair
-    latitudeMargin = DISTANCE_THRESHOLD / 110_000
-    # partitions own their leading rows; trailing rows are only candidates
+
+    # Partitions own their leading rows; trailing rows are only candidates
     primaryCount = aisData.attrs.get("collision_primary_count", len(data))
     reports = data.to_dict("records")
     collisions = []
 
     for i in range(primaryCount):
         j = slice(i + 1, lastCandidates[i])
-        # cheap vectorized filters before the exact (and expensive) checkCollision
+
+        # Vectorized filtering before collision detection
         candidates = (
             (vessels[i] != vessels[j])
             & ((speeds[i] != 0) | (speeds[j] != 0))
-            & (lowLatitudes[i] <= highLatitudes[j] + latitudeMargin)
-            & (lowLatitudes[j] <= highLatitudes[i] + latitudeMargin)
         )
+
         for offset in np.flatnonzero(candidates):
             reportA, reportB = reports[i], reports[i + 1 + offset]
-            # consistent pair orientation: the smaller MMSI is always vessel A
+
+            # Consistent pair orientation
             if reportA["MMSI"] > reportB["MMSI"]:
                 reportA, reportB = reportB, reportA
+
             if checkCollision(reportA, reportB):
                 collisions.append(
-                    (reportA["MMSI"], reportA["DateTime"], reportB["MMSI"], reportB["DateTime"])
+                    (
+                        reportA["MMSI"],
+                        reportA["DateTime"],
+                        reportB["MMSI"],
+                        reportB["DateTime"]
+                    )
                 )
 
     return pd.DataFrame.from_records(collisions, columns=columns).astype(resultTypes)
 
 def partitionData(data: pd.DataFrame, numPartitions: int | None) -> list[pd.DataFrame]:
     if numPartitions is None:
-        # one partition per core, but not so many that process overhead dominates small inputs
+        # Determine partition count based on CPU capacity and dataset size
         numPartitions = min(mp.cpu_count(), max(1, (len(data) + 2047) // 2048))
     if numPartitions < 1:
         raise ValueError("numPartitions must be positive")
     if data.empty:
         return [data.copy()]
 
-    # equal-sized time ranges of primary rows; LOOKAHEAD_TIME bounds the overlap between them
+    # Divide chronologically sorted observations into equally sized groups of primary rows
     data = data.sort_values(["DateTime", "MMSI"])
     times = data["DateTime"].to_numpy()
     endTimes = (data["DateTime"] + data["LookaheadTime"]).to_numpy()
@@ -211,6 +217,7 @@ def processMultiThreaded(partitions: list[pd.DataFrame]):
         results = pool.map(processSingleThreaded, partitions)
     return pd.concat(results, ignore_index=True)
 
+
 def main():
     data = getData()
 
@@ -222,6 +229,7 @@ def main():
     collisions1 = collisions1.sort_values(["A.MMSI", "A.DateTime", "B.MMSI", "B.DateTime"]).reset_index(drop=True)
     collisions2 = collisions2.sort_values(["A.MMSI", "A.DateTime", "B.MMSI", "B.DateTime"]).reset_index(drop=True)
     collisionsDiff = collisions1.compare(collisions2)
+
     if(collisionsDiff.empty):
         print("Single-threaded results and multi-threaded results are equivalent.")
     else:
